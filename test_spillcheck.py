@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,50 @@ class SpillcheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stdout, "child output\n")
         self.assertIn("[outside allowlist]", result.stderr)
+
+    def test_json_stdout_separates_child_output_and_unexpected_paths(self):
+        program = (
+            "from pathlib import Path as P; print('building'); "
+            "P('output').touch(); P('debug.log').touch(); P('cache').touch()"
+        )
+        result = self.run_tool(program, "--allow", "output", "--ignore", "cache", "--json", "-")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "command": [sys.executable, "-c", program],
+            "exit_code": 3,
+            "outside_allowlist": ["debug.log"],
+            "changed": ["output"],
+        })
+        self.assertIn("building", result.stderr)
+        self.assertIn("[outside allowlist]", result.stderr)
+
+    def test_json_file_preserves_child_status_and_excludes_receipt(self):
+        receipt = self.root / "result.json"
+        result = self.run_tool(
+            "from pathlib import Path; Path('debug').touch(); print('child'); raise SystemExit(7)",
+            "--json", str(receipt), "--allow", "dist",
+        )
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, "child\n")
+        report = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(report["exit_code"], 7)
+        self.assertEqual(report["outside_allowlist"], ["debug"])
+        self.assertEqual(report["changed"], [])
+
+    def test_json_no_changes(self):
+        result = self.run_tool("pass", "--json", "-")
+        self.assertEqual(result.returncode, 0)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["changed"], [])
+        self.assertEqual(report["outside_allowlist"], [])
+
+    def test_json_does_not_overwrite_child_file(self):
+        result = self.run_tool(
+            "from pathlib import Path; Path('result.json').write_bytes(b'child')",
+            "--json", str(self.root / "result.json"),
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual((self.root / "result.json").read_bytes(), b"child")
 
 
 if __name__ == "__main__":

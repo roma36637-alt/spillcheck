@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -67,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(
         description="Show what changed on disk after a command.",
-        usage="%(prog)s [-C DIR] [--allow PATH] [--ignore PATH] -- COMMAND [ARG ...]",
+        usage="%(prog)s [-C DIR] [--allow PATH] [--ignore PATH] [--json FILE] -- COMMAND [ARG ...]",
         allow_abbrev=False,
     )
     parser.add_argument("-C", "--root", type=Path, default=Path("."),
@@ -76,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="allow changes at this path or below it (repeatable)")
     parser.add_argument("--ignore", action="append", type=relative_prefix, default=[],
                         help="skip this path and everything below it (repeatable)")
+
+    parser.add_argument("--json", metavar="FILE", help="write a new JSON receipt, or - for stdout")
 
     if "--" not in argv:
         parser.parse_args(argv)  # Handle --help before requiring a command.
@@ -87,12 +90,17 @@ def main(argv: list[str] | None = None) -> int:
     if not command:
         parser.error("missing command after --")
 
+    if options.json not in (None, "-") and os.path.lexists(options.json):
+        parser.error("JSON receipt already exists")
+
     stage = "before scan"
     try:
         root = options.root.resolve(strict=True)
         before = snapshot(root, options.ignore)
         stage = "running command"
-        status = subprocess.run(command, cwd=root, check=False).returncode
+        # Keep stdout parseable even when the child prints progress.
+        child_stdout = sys.stderr if options.json == "-" else None
+        status = subprocess.run(command, cwd=root, check=False, stdout=child_stdout).returncode
         stage = "after scan"
         after = snapshot(root, options.ignore)
     except (OSError, RuntimeError, ValueError) as error:
@@ -100,27 +108,44 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print("Spillcheck receipt:", file=sys.stderr)
-    changed = violated = False
+    changed = []
+    outside = []
 
     for name in sorted(before.keys() | after.keys()):
         old, new = before.get(name), after.get(name)
         if old == new:
             continue
 
-        changed = True
         mark = "+" if old is None else "-" if new is None else "~"
         unexpected = bool(options.allow) and not under(name, options.allow)
-        violated = violated or unexpected
+        (outside if unexpected else changed).append(name)
         suffix = "  [outside allowlist]" if unexpected else ""
         print(f"{mark} {name!r}{suffix}", file=sys.stderr)
 
-    if not changed:
+    if not changed and not outside:
         print("(no file changes)", file=sys.stderr)
 
-    if status:
-        return status if status > 0 else 128 - status
+    code = status if status >= 0 else 128 - status
+    if not code and outside:
+        code = 3
 
-    return 3 if violated else 0
+    if options.json is not None:
+        receipt = json.dumps({
+            "command": command,
+            "exit_code": code,
+            "outside_allowlist": outside,
+            "changed": changed,
+        })
+        try:
+            if options.json == "-":
+                print(receipt, flush=True)
+            else:
+                with open(options.json, "x", encoding="utf-8") as output:
+                    output.write(receipt + "\n")
+        except (OSError, ValueError) as error:
+            print(f"spillcheck: writing JSON receipt: {error}", file=sys.stderr)
+            return 2
+    return code
 
 
 if __name__ == "__main__":
