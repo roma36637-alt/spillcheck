@@ -46,6 +46,26 @@ python spillcheck.py --ignore .venv --allow generated -- python tools/generate.p
   Spillcheck returns `3` for an allowlist violation, `0` for success, or `2`
   for a tool or usage error.
 
+## JSON receipts
+
+```sh
+python spillcheck.py --allow dist --json - -- python tools/generate.py
+```
+
+Use `--json -` for one JSON object on stdout. The child output and human
+receipt go to stderr in this mode. Use `--json report.json` to preserve
+child stdout and create a new file relative to the caller's directory,
+even with `-C`. The file is written after the final scan. An existing
+destination or a write error gives exit code 2.
+
+```json
+{"command":["python","tools/generate.py"],"exit_code":3,"outside_allowlist":["debug.log"],"changed":["dist/report.txt"]}
+```
+
+The two sorted path lists are disjoint. Without an allowlist, all changes
+go in `changed`. The exit code includes child failures. Receipts include
+command arguments, so keep secrets out of the command line.
+
 ## Use it in CI
 
 ```yaml
